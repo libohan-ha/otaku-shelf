@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { X, Upload, Loader2 } from 'lucide-react'
+import { X, Upload, Loader2, Plus, Trash2 } from 'lucide-react'
 import StarRating from './StarRating.jsx'
 import { api, resolveCover } from '../api.js'
 
@@ -7,6 +7,7 @@ const empty = {
   title: '',
   type: 'manga',
   url: '',
+  links: [{ url: '', note: '' }],
   cover: '',
   tags: '',
   note: '',
@@ -22,7 +23,7 @@ export default function ItemForm({ open, initial, onClose, onSaved }) {
 
   useEffect(() => {
     if (open) {
-      setForm(initial ? { ...empty, ...initial } : empty)
+      setForm(normalizeInitial(initial))
       setError('')
     }
   }, [open, initial])
@@ -30,6 +31,19 @@ export default function ItemForm({ open, initial, onClose, onSaved }) {
   if (!open) return null
 
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }))
+  const setLink = (index, key, value) => {
+    setForm((f) => ({
+      ...f,
+      links: f.links.map((link, i) => (i === index ? { ...link, [key]: value } : link)),
+    }))
+  }
+  const addLink = () => setForm((f) => ({ ...f, links: [...f.links, { url: '', note: '' }] }))
+  const removeLink = (index) => {
+    setForm((f) => {
+      const links = f.links.filter((_, i) => i !== index)
+      return { ...f, links: links.length ? links : [{ url: '', note: '' }] }
+    })
+  }
 
   const handleUpload = async (file) => {
     if (!file) return
@@ -47,7 +61,10 @@ export default function ItemForm({ open, initial, onClose, onSaved }) {
 
   const submit = async (e) => {
     e.preventDefault()
-    if (!form.title.trim() || !form.url.trim()) {
+    const links = form.links
+      .map((link) => ({ url: link.url.trim(), note: link.note.trim() }))
+      .filter((link) => link.url)
+    if (!form.title.trim() || links.length === 0) {
       setError('标题和链接不能为空')
       return
     }
@@ -57,7 +74,8 @@ export default function ItemForm({ open, initial, onClose, onSaved }) {
       const payload = {
         ...form,
         title: form.title.trim(),
-        url: form.url.trim(),
+        url: links[0].url,
+        links,
         tags: form.tags
           .split(',')
           .map((t) => t.trim())
@@ -135,12 +153,40 @@ export default function ItemForm({ open, initial, onClose, onSaved }) {
           </Field>
 
           <Field label="链接 *">
-            <input
-              value={form.url}
-              onChange={(e) => set('url', e.target.value)}
-              className={inputCls}
-              placeholder="https://..."
-            />
+            <div className="space-y-2">
+              {form.links.map((link, index) => (
+                <div key={index} className="grid grid-cols-[1fr_104px_auto] gap-2">
+                  <input
+                    value={link.url}
+                    onChange={(e) => setLink(index, 'url', e.target.value)}
+                    className={inputCls}
+                    placeholder="https://..."
+                  />
+                  <input
+                    value={link.note}
+                    onChange={(e) => setLink(index, 'note', e.target.value)}
+                    className={inputCls}
+                    placeholder="72话"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removeLink(index)}
+                    className="grid h-9 w-9 place-items-center rounded-lg border border-white/10 bg-white/[0.03] text-zinc-400 hover:bg-red-500/15 hover:text-red-300"
+                    title="删除链接"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={addLink}
+                className="inline-flex items-center gap-1.5 rounded-md bg-white/5 px-2.5 py-1.5 text-xs text-zinc-200 ring-1 ring-white/10 hover:bg-white/10"
+              >
+                <Plus size={12} />
+                增加链接
+              </button>
+            </div>
           </Field>
 
           <Field label="封面">
@@ -240,4 +286,23 @@ function Field({ label, children }) {
       {children}
     </label>
   )
+}
+
+function normalizeInitial(initial) {
+  if (!initial) return { ...empty, links: [{ url: '', note: '' }] }
+  const links =
+    Array.isArray(initial.links) && initial.links.length
+      ? initial.links
+      : initial.url
+        ? [{ url: initial.url, note: '' }]
+        : [{ url: '', note: '' }]
+
+  return {
+    ...empty,
+    ...initial,
+    links: links.map((link) => ({
+      url: link.url || '',
+      note: link.note || '',
+    })),
+  }
 }

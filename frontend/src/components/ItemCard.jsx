@@ -5,12 +5,14 @@ import { resolveCover } from '../api.js'
 export default function ItemCard({ item, onEdit, onDelete }) {
   const cover = resolveCover(item.cover)
   const tags = (item.tags || '').split(',').map((t) => t.trim()).filter(Boolean)
+  const links = getLinks(item)
+  const primaryUrl = links[0]?.url || item.url
 
   return (
     <div className="group relative flex flex-col overflow-hidden rounded-2xl border border-white/5 bg-white/[0.03] backdrop-blur transition hover:border-white/15 hover:bg-white/[0.05]">
       {/* 封面 */}
       <a
-        href={item.url}
+        href={primaryUrl}
         target="_blank"
         rel="noreferrer"
         className="relative block aspect-[3/4] overflow-hidden bg-gradient-to-br from-zinc-800 to-zinc-900"
@@ -71,6 +73,29 @@ export default function ItemCard({ item, onEdit, onDelete }) {
           <p className="line-clamp-2 text-xs text-zinc-400">{item.note}</p>
         )}
 
+        {links.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {links.slice(0, 4).map((link, index) => (
+              <a
+                key={`${link.url}-${index}`}
+                href={link.url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex max-w-full items-center gap-1 rounded-md bg-white/5 px-1.5 py-0.5 text-[10px] text-zinc-300 ring-1 ring-white/5 hover:bg-white/10 hover:text-white"
+                title={link.note ? `${link.note}: ${link.url}` : link.url}
+              >
+                <ExternalLink size={10} />
+                <span className="truncate">{link.note || `链接${index + 1}`}</span>
+              </a>
+            ))}
+            {links.length > 4 && (
+              <span className="rounded-md bg-white/5 px-1.5 py-0.5 text-[10px] text-zinc-500 ring-1 ring-white/5">
+                +{links.length - 4}
+              </span>
+            )}
+          </div>
+        )}
+
         <div className="mt-auto flex items-center justify-end gap-1 pt-1 opacity-0 transition group-hover:opacity-100">
           <button
             onClick={() => onEdit(item)}
@@ -90,4 +115,11 @@ export default function ItemCard({ item, onEdit, onDelete }) {
       </div>
     </div>
   )
+}
+
+function getLinks(item) {
+  if (Array.isArray(item.links) && item.links.length) {
+    return item.links.filter((link) => link?.url)
+  }
+  return item.url ? [{ url: item.url, note: '' }] : []
 }

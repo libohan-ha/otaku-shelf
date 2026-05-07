@@ -5,6 +5,7 @@ FastAPI + SQLite，支持 CRUD、搜索、标签筛选、封面上传。
 import os
 import uuid
 import shutil
+import json
 from typing import Optional, List
 from contextlib import asynccontextmanager
 
@@ -12,7 +13,7 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, Column, Integer, String, Text, Float, DateTime, or_, func
+from sqlalchemy import create_engine, Column, Integer, String, Text, Float, DateTime, or_, func, inspect, text
 from sqlalchemy.orm import sessionmaker, declarative_base, Session
 from datetime import datetime
 
@@ -34,6 +35,7 @@ class Item(Base):
     title = Column(String(255), nullable=False, index=True)
     type = Column(String(20), nullable=False, default="manga")  # manga | anime
     url = Column(Text, nullable=False)
+    links_data = Column("links", Text, default="[]")
     cover = Column(Text, default="")           # 封面 URL 或 /uploads/xxx.jpg
     tags = Column(Text, default="")            # 逗号分隔
     note = Column(Text, default="")
@@ -41,15 +43,70 @@ class Item(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+    @property
+    def links(self):
+        try:
+            raw = json.loads(self.links_data or "[]")
+        except json.JSONDecodeError:
+            raw = []
+        links = [
+            {
+                "url": str(link.get("url", "")).strip(),
+                "note": str(link.get("note", "")).strip(),
+            }
+            for link in raw
+            if isinstance(link, dict) and str(link.get("url", "")).strip()
+        ]
+        if not links and self.url:
+            links.append({"url": self.url, "note": ""})
+        return links
+
+    @links.setter
+    def links(self, value):
+        links = [
+            {
+                "url": str(link.get("url", "")).strip(),
+                "note": str(link.get("note", "")).strip(),
+            }
+            for link in (value or [])
+            if isinstance(link, dict) and str(link.get("url", "")).strip()
+        ]
+        self.links_data = json.dumps(links, ensure_ascii=False)
+        if links:
+            self.url = links[0]["url"]
+
 
 Base.metadata.create_all(bind=engine)
 
 
+def ensure_schema():
+    columns = {col["name"] for col in inspect(engine).get_columns("items")}
+    with engine.begin() as conn:
+        if "links" not in columns:
+            conn.execute(text("ALTER TABLE items ADD COLUMN links TEXT DEFAULT '[]'"))
+            conn.execute(
+                text(
+                    "UPDATE items "
+                    "SET links = json_array(json_object('url', url, 'note', '')) "
+                    "WHERE url IS NOT NULL AND url != ''"
+                )
+            )
+
+
+ensure_schema()
+
+
 # ---------------- Schemas ----------------
+class ItemLink(BaseModel):
+    url: str
+    note: str = ""
+
+
 class ItemBase(BaseModel):
     title: str = Field(..., min_length=1, max_length=255)
     type: str = Field("manga", pattern="^(manga|anime)$")
-    url: str
+    url: str = ""
+    links: List[ItemLink] = Field(default_factory=list)
     cover: str = ""
     tags: str = ""
     note: str = ""
@@ -107,7 +164,7 @@ def list_items(
     query = db.query(Item)
     if q:
         like = f"%{q}%"
-        query = query.filter(or_(Item.title.like(like), Item.tags.like(like), Item.note.like(like)))
+        query = query.filter(or_(Item.title.like(like), Item.tags.like(like), Item.note.like(like), Item.links_data.like(like)))
     if type:
         query = query.filter(Item.type == type)
     if tag:
@@ -125,7 +182,12 @@ def get_item(item_id: int, db: Session = Depends(get_db)):
 
 @app.post("/api/items", response_model=ItemOut)
 def create_item(payload: ItemCreate, db: Session = Depends(get_db)):
-    item = Item(**payload.model_dump())
+    data = payload.model_dump()
+    links = normalize_links(data)
+    if not links:
+        raise HTTPException(400, "At least one link is required")
+    item = Item(**{k: v for k, v in data.items() if k != "links"})
+    item.links = links
     db.add(item)
     db.commit()
     db.refresh(item)
@@ -137,11 +199,33 @@ def update_item(item_id: int, payload: ItemUpdate, db: Session = Depends(get_db)
     item = db.query(Item).get(item_id)
     if not item:
         raise HTTPException(404, "Item not found")
-    for k, v in payload.model_dump().items():
-        setattr(item, k, v)
+    data = payload.model_dump()
+    links = normalize_links(data)
+    if not links:
+        raise HTTPException(400, "At least one link is required")
+    for k, v in data.items():
+        if k != "links":
+            setattr(item, k, v)
+    item.links = links
     db.commit()
     db.refresh(item)
     return item
+
+
+def normalize_links(data):
+    links = [
+        {
+            "url": str(link.get("url", "")).strip(),
+            "note": str(link.get("note", "")).strip(),
+        }
+        for link in data.get("links", [])
+        if str(link.get("url", "")).strip()
+    ]
+    legacy_url = str(data.get("url", "")).strip()
+    if not links and legacy_url:
+        links.append({"url": legacy_url, "note": ""})
+    data["url"] = links[0]["url"] if links else legacy_url
+    return links
 
 
 @app.delete("/api/items/{item_id}")
