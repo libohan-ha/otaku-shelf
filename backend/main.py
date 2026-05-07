@@ -6,11 +6,14 @@ import os
 import uuid
 import shutil
 import json
+import csv
+import io
 from typing import Optional, List
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, Column, Integer, String, Text, Float, DateTime, or_, func, inspect, text
@@ -130,6 +133,10 @@ class ItemOut(ItemBase):
         from_attributes = True
 
 
+class ImportResult(BaseModel):
+    imported: int
+
+
 # ---------------- 依赖 ----------------
 def get_db():
     db = SessionLocal()
@@ -228,6 +235,87 @@ def normalize_links(data):
     return links
 
 
+def item_to_backup(item):
+    return {
+        "id": item.id,
+        "title": item.title,
+        "type": item.type,
+        "url": item.url,
+        "links": item.links,
+        "cover": item.cover or "",
+        "tags": item.tags or "",
+        "note": item.note or "",
+        "rating": item.rating or 0,
+        "created_at": item.created_at.isoformat() if item.created_at else "",
+        "updated_at": item.updated_at.isoformat() if item.updated_at else "",
+    }
+
+
+def item_data_from_backup(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("Backup item must be an object")
+    links = raw.get("links")
+    if isinstance(links, str):
+        try:
+            links = json.loads(links)
+        except json.JSONDecodeError:
+            links = []
+    data = {
+        "title": str(raw.get("title", "")).strip(),
+        "type": raw.get("type") if raw.get("type") in {"manga", "anime"} else "manga",
+        "url": str(raw.get("url", "")).strip(),
+        "links": links if isinstance(links, list) else [],
+        "cover": str(raw.get("cover", "") or ""),
+        "tags": str(raw.get("tags", "") or ""),
+        "note": str(raw.get("note", "") or ""),
+        "rating": float(raw.get("rating") or 0),
+    }
+    payload = ItemCreate(**data)
+    return payload.model_dump()
+
+
+def create_item_from_data(data, db):
+    links = normalize_links(data)
+    if not data.get("title") or not links:
+        raise ValueError("Item title and at least one link are required")
+    item = Item(**{k: v for k, v in data.items() if k != "links"})
+    item.links = links
+    db.add(item)
+    return item
+
+
+def import_items(rows, db):
+    imported = 0
+    for raw in rows:
+        data = item_data_from_backup(raw)
+        create_item_from_data(data, db)
+        imported += 1
+    db.commit()
+    return imported
+
+
+def parse_backup_json(content):
+    try:
+        data = json.loads(content.decode("utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, f"Invalid JSON backup: {exc}") from exc
+    if isinstance(data, dict):
+        items = data.get("items")
+    else:
+        items = data
+    if not isinstance(items, list):
+        raise HTTPException(400, "Backup JSON must be an item array or an object with an items array")
+    return items
+
+
+def parse_backup_csv(content):
+    text_content = content.decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(text_content))
+    if not reader.fieldnames:
+        raise HTTPException(400, "Invalid CSV backup")
+    return list(reader)
+
+
 @app.delete("/api/items/{item_id}")
 def delete_item(item_id: int, db: Session = Depends(get_db)):
     item = db.query(Item).get(item_id)
@@ -244,6 +332,56 @@ def delete_item(item_id: int, db: Session = Depends(get_db)):
     db.delete(item)
     db.commit()
     return {"ok": True}
+
+
+@app.get("/api/backup.json")
+def export_json(db: Session = Depends(get_db)):
+    items = db.query(Item).order_by(Item.updated_at.desc()).all()
+    data = {
+        "version": 1,
+        "exported_at": datetime.utcnow().isoformat(),
+        "items": [item_to_backup(item) for item in items],
+    }
+    content = json.dumps(data, ensure_ascii=False, indent=2)
+    return Response(
+        content=content,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="otaku-shelf-backup.json"'},
+    )
+
+
+@app.get("/api/backup.csv")
+def export_csv(db: Session = Depends(get_db)):
+    items = db.query(Item).order_by(Item.updated_at.desc()).all()
+    fields = ["title", "type", "url", "links", "cover", "tags", "note", "rating", "created_at", "updated_at"]
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    for item in items:
+        row = item_to_backup(item)
+        row["links"] = json.dumps(row["links"], ensure_ascii=False)
+        writer.writerow({field: row.get(field, "") for field in fields})
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="otaku-shelf-backup.csv"'},
+    )
+
+
+@app.post("/api/backup/import", response_model=ImportResult)
+async def import_backup(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    content = await file.read()
+    filename = (file.filename or "").lower()
+    if filename.endswith(".csv"):
+        rows = parse_backup_csv(content)
+    else:
+        rows = parse_backup_json(content)
+    try:
+        imported = import_items(rows, db)
+    except (TypeError, ValueError) as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc)) from exc
+    return {"imported": imported}
 
 
 @app.post("/api/upload")
